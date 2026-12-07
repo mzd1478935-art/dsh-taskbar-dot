@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -9,16 +10,16 @@ using System.Threading;
 
 internal static class TaskbarDot
 {
-    // ~10 KB helper. No UI, no polling of DSH: it finds the DSH window by
-    // title, optionally plays a short synthesized tone, paints one overlay
-    // icon, then waits for the user to come back and clears it.
+    // Draw a single overlay on a DSH window, then clear it on focus,
+    // timeout, or when the host closes the managed input pipe.
 
     private static string Title = "DeepSeek Harness";
+    private static string OwnerPath = "";
+    private static uint PreferredPid;
     private static readonly int[] DotSizes = { 6, 7, 8, 9, 10 };
     private static int SizeLevel = 3;          // 1..5, 3 = 8px (the original dot)
     private static string SoundPreset = "";    // "" | tick | blip | chime | pop | soft
     private static string SoundOnly = "";
-    private static byte[] KeepWav;   // PlaySound(SND_MEMORY) 播放期间缓冲必须存活
 
     [ComImport, Guid("56FDF344-FD6D-11d0-958A-006097C9A090")]
     private class TaskbarList { }
@@ -50,16 +51,23 @@ internal static class TaskbarDot
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumProc cb, IntPtr p);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowTextW(IntPtr h, StringBuilder s, int n);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr h, uint command);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr h, out uint processId);
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool DestroyIcon(IntPtr icon);
     [DllImport("ole32.dll")] private static extern int CoCreateInstance(ref Guid clsid, IntPtr outer, uint ctx, ref Guid iid, out IntPtr instance);
     [DllImport("winmm.dll", CharSet = CharSet.Unicode)]
     private static extern bool PlaySound(byte[] data, IntPtr module, uint flags);
     private delegate bool EnumProc(IntPtr h, IntPtr p);
     [StructLayout(LayoutKind.Sequential)] private struct RECT { public int L, T, R, B; }
 
-    private const uint SND_ASYNC = 0x0001;
+    private const uint GW_OWNER = 4;
     private const uint SND_NODEFAULT = 0x0002;
     private const uint SND_MEMORY = 0x0004;
+
+    private static readonly bool LogEnabled =
+        Environment.GetEnvironmentVariable("DSH_TASKBAR_DOT_LOG") == "1";
 
     private static string LogPath()
     {
@@ -70,6 +78,7 @@ internal static class TaskbarDot
 
     private static void Log(string message)
     {
+        if (!LogEnabled) return;
         try
         {
             string path = LogPath();
@@ -81,21 +90,59 @@ internal static class TaskbarDot
         catch { }
     }
 
-    private static IntPtr FindDshWindow()
+    private static bool IsDshProcess(uint pid)
+    {
+        try
+        {
+            using (var process = Process.GetProcessById((int)pid))
+            {
+                if (OwnerPath.Length == 0)
+                    return string.Equals(process.ProcessName, "DeepSeek Harness", StringComparison.OrdinalIgnoreCase);
+                var module = process.MainModule;
+                return module != null && string.Equals(module.FileName, OwnerPath, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+        catch (ArgumentException) { return false; } // process already exited
+        catch (InvalidOperationException) { return false; }
+        catch (System.ComponentModel.Win32Exception) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    private static IntPtr FindDshWindow(out uint pid)
     {
         IntPtr best = IntPtr.Zero;
-        long bestArea = 0;
+        uint bestPid = 0;
+        long bestArea = -1;
+        var owners = new Dictionary<uint, bool>();
         EnumWindows((h, p) =>
         {
+            if (!IsWindowVisible(h) || GetWindow(h, GW_OWNER) != IntPtr.Zero) return true;
             var sb = new StringBuilder(512);
             GetWindowTextW(h, sb, 512);
             if (sb.ToString().IndexOf(Title, StringComparison.OrdinalIgnoreCase) < 0) return true;
+            uint windowPid;
+            if (GetWindowThreadProcessId(h, out windowPid) == 0) return true;
+            bool matches;
+            if (!owners.TryGetValue(windowPid, out matches))
+            {
+                matches = IsDshProcess(windowPid);
+                owners[windowPid] = matches;
+            }
+            if (!matches) return true;
             RECT r;
-            GetWindowRect(h, out r);
+            if (!GetWindowRect(h, out r)) return true;
             long area = Math.Max(0, r.R - r.L) * (long)Math.Max(0, r.B - r.T);
-            if (area >= bestArea) { bestArea = area; best = h; }
+            bool preferred = windowPid == PreferredPid;
+            bool bestPreferred = bestPid != 0 && bestPid == PreferredPid;
+            if ((preferred && !bestPreferred) || (preferred == bestPreferred && area > bestArea))
+            {
+                bestArea = area;
+                bestPid = windowPid;
+                best = h;
+            }
             return true;
         }, IntPtr.Zero);
+        pid = bestPid;
         return best;
     }
 
@@ -134,8 +181,15 @@ internal static class TaskbarDot
     private static bool Apply(ITaskbarList3 taskbar, IntPtr hwnd, bool on, out int hr)
     {
         IntPtr icon = on ? DotIcon() : IntPtr.Zero;
-        hr = taskbar.SetOverlayIcon(hwnd, icon, on ? "Task completed" : "");
-        return hr == 0;
+        try
+        {
+            hr = taskbar.SetOverlayIcon(hwnd, icon, on ? "Task completed" : "");
+            return hr == 0;
+        }
+        finally
+        {
+            if (icon != IntPtr.Zero) DestroyIcon(icon);
+        }
     }
 
     /* ---- short synthesized notification tones (no audio files shipped) ---- */
@@ -202,16 +256,37 @@ internal static class TaskbarDot
         }
     }
 
-    private static void Play(string preset)
+    private static bool Play(string preset)
     {
-        if (string.IsNullOrWhiteSpace(preset) || preset == "off") return;
+        if (string.IsNullOrWhiteSpace(preset) || preset == "off") return true;
         try
         {
-            byte[] wav = BuildWav(preset);
-            KeepWav = wav;
-            PlaySound(wav, IntPtr.Zero, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+            if (PlaySound(BuildWav(preset), IntPtr.Zero, SND_MEMORY | SND_NODEFAULT)) return true;
+            Log("sound failed: " + preset);
         }
         catch (Exception e) { Log("sound failed: " + e.Message); }
+        return false;
+    }
+
+    private static void WatchHost(ManualResetEvent stopped)
+    {
+        var reader = new Thread(() =>
+        {
+            try
+            {
+                using (Stream input = Console.OpenStandardInput()) input.ReadByte();
+            }
+            catch (IOException) { }
+            finally { stopped.Set(); }
+        });
+        reader.IsBackground = true;
+        reader.Start();
+    }
+
+    private static bool IsSameWindow(IntPtr hwnd, uint pid)
+    {
+        uint currentPid;
+        return GetWindowThreadProcessId(hwnd, out currentPid) != 0 && currentPid == pid;
     }
 
     [STAThread]
@@ -219,11 +294,16 @@ internal static class TaskbarDot
     {
         bool clear = false;
         bool hold = false;
+        bool managed = false;
         foreach (string arg in args)
         {
             if (string.Equals(arg, "clear", StringComparison.OrdinalIgnoreCase)) clear = true;
             else if (string.Equals(arg, "hold", StringComparison.OrdinalIgnoreCase)) hold = true;
+            else if (string.Equals(arg, "managed", StringComparison.OrdinalIgnoreCase)) managed = true;
             else if (arg.StartsWith("title=", StringComparison.OrdinalIgnoreCase)) Title = arg.Substring(6);
+            else if (arg.StartsWith("owner=", StringComparison.OrdinalIgnoreCase)) OwnerPath = arg.Substring(6);
+            else if (arg.StartsWith("preferredpid=", StringComparison.OrdinalIgnoreCase))
+                uint.TryParse(arg.Substring(13), out PreferredPid);
             else if (arg.StartsWith("size=", StringComparison.OrdinalIgnoreCase))
             {
                 int level;
@@ -235,15 +315,18 @@ internal static class TaskbarDot
 
         if (!string.IsNullOrEmpty(SoundOnly))
         {
-            Play(SoundOnly);
-            Thread.Sleep(350);
+            if (!Play(SoundOnly)) return 4;
             Log("sound-only " + SoundOnly);
             return 0;
         }
 
-        if (!string.IsNullOrEmpty(SoundPreset)) Play(SoundPreset);
+        var stopped = new ManualResetEvent(false);
+        if (managed) WatchHost(stopped);
+        Play(SoundPreset);
+        if (stopped.WaitOne(0)) return 0;
 
-        IntPtr hwnd = FindDshWindow();
+        uint pid;
+        IntPtr hwnd = FindDshWindow(out pid);
         if (hwnd == IntPtr.Zero) { Log("no DSH window"); return 2; }
 
         ITaskbarList3 taskbar;
@@ -259,7 +342,6 @@ internal static class TaskbarDot
 
         if (!hold && GetForegroundWindow() == hwnd)
         {
-            if (!string.IsNullOrEmpty(SoundPreset) && SoundPreset != "off") Thread.Sleep(260); // 让异步提示音播完再退出
             Log("skip (foreground at completion) size=" + SizeLevel + " sound=" + SoundPreset);
             return 0;
         }
@@ -267,30 +349,33 @@ internal static class TaskbarDot
         bool ok = false;
         for (int attempt = 0; attempt < 3 && !ok; attempt++)
         {
+            if (!IsSameWindow(hwnd, pid) || stopped.WaitOne(0)) return 0;
             ok = Apply(taskbar, hwnd, true, out hr);
-            if (!ok) Thread.Sleep(300);
+            if (!ok && stopped.WaitOne(300)) return 0;
         }
         Log("show hwnd=" + hwnd + " ok=" + ok + " hr=" + hr + " size=" + SizeLevel + " sound=" + SoundPreset);
         if (!ok) return 1;
 
-        DateTime deadline = DateTime.UtcNow.AddMinutes(hold ? 60 : 30);
-        while (DateTime.UtcNow < deadline)
+        var timer = Stopwatch.StartNew();
+        TimeSpan limit = TimeSpan.FromMinutes(hold ? 60 : 30);
+        string reason = "timeout";
+        while (timer.Elapsed < limit)
         {
-            if (hold) { Thread.Sleep(1000); continue; }
-            Thread.Sleep(400);
-            RECT probe;
-            if (!GetWindowRect(hwnd, out probe)) break;
-            if (GetForegroundWindow() == hwnd)
+            if (stopped.WaitOne(400))
             {
-                Thread.Sleep(1200);
-                Apply(taskbar, hwnd, false, out hr);
-                Log("auto-clear (focused) hr=" + hr);
-                return 0;
+                reason = "host closed";
+                break;
+            }
+            if (!IsSameWindow(hwnd, pid)) return 0;
+            if (!hold && GetForegroundWindow() == hwnd)
+            {
+                reason = "focused";
+                break;
             }
         }
-        // 超时（30 分钟没人回来）也要把点撤掉，不能把 overlay 永久留在任务栏上。
-        Apply(taskbar, hwnd, false, out hr);
-        Log("auto-clear (timeout) hr=" + hr);
-        return 0;
+        if (!IsSameWindow(hwnd, pid)) return 0;
+        bool cleared = Apply(taskbar, hwnd, false, out hr);
+        Log("auto-clear (" + reason + ") hr=" + hr);
+        return cleared ? 0 : 1;
     }
 }

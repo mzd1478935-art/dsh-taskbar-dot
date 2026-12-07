@@ -31,22 +31,33 @@ window.__ModuleLoader__.load({
       soft: '嗯（柔和）'
     }
 
-    async function getSettings() {
-      const res = await fetch(`${API}/settings`, { headers: { accept: 'application/json' } })
-      return res.json()
+    async function requestJson(path, options) {
+      const res = await fetch(`${API}${path}`, options)
+      const doc = await res.json().catch(() => null)
+
+      const serverError = doc && typeof doc === 'object' ? (doc.error || doc.message) : ''
+      if (!res.ok) throw new Error(serverError || `请求失败（HTTP ${res.status}）`)
+      if (!doc || typeof doc !== 'object') throw new Error('服务器返回了无效的响应')
+      if (doc.ok !== true) throw new Error(serverError || '请求失败')
+      return doc
+    }
+
+    async function settingsRequest(options) {
+      const doc = await requestJson('/settings', options)
+      if (!doc.settings || typeof doc.settings !== 'object') throw new Error('响应中没有设置')
+      return doc.settings
     }
 
     async function saveSettings(patch) {
-      const res = await fetch(`${API}/settings`, {
+      return settingsRequest({
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(patch)
       })
-      return res.json()
     }
 
     async function preview(preset) {
-      await fetch(`${API}/preview`, {
+      return requestJson('/preview', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ preset })
@@ -63,29 +74,42 @@ window.__ModuleLoader__.load({
 
     function Card(props) {
       const [settings, setSettings] = React.useState(null)
-      const [busy, setBusy] = React.useState(false)
+      const [pending, setPending] = React.useState('')
       const [error, setError] = React.useState('')
+      const busy = Boolean(pending)
 
       React.useEffect(() => {
         let alive = true
-        getSettings()
-          .then((doc) => { if (alive) setSettings(doc?.settings || null) })
+        if (props?.view === 'summary') return
+        settingsRequest({ headers: { accept: 'application/json' } })
+          .then((current) => { if (alive) setSettings(current) })
           .catch((e) => { if (alive) setError(String(e?.message || e)) })
         return () => { alive = false }
-      }, [])
+      }, [props?.view])
 
       if (props && props.view === 'summary') return '任务栏蓝点：完成提示的形状、大小与提示音。'
 
       const update = async (patch) => {
-        setBusy(true)
+        setPending('save')
         setError('')
         try {
-          const doc = await saveSettings(patch)
-          if (doc?.settings) setSettings(doc.settings)
+          setSettings(await saveSettings(patch))
         } catch (e) {
           setError(String(e?.message || e))
         } finally {
-          setBusy(false)
+          setPending('')
+        }
+      }
+
+      const runPreview = async (preset) => {
+        setPending('preview')
+        setError('')
+        try {
+          await preview(preset)
+        } catch (e) {
+          setError(String(e?.message || e))
+        } finally {
+          setPending('')
         }
       }
 
@@ -128,7 +152,7 @@ window.__ModuleLoader__.load({
             h('button', {
               type: 'button',
               disabled: busy || settings.sound === 'off',
-              onClick: () => preview(settings.sound),
+              onClick: () => runPreview(settings.sound),
               style: {
                 padding: '6px 12px', borderRadius: 8, font: 'inherit', fontSize: 13,
                 cursor: 'pointer', color: 'inherit', background: 'transparent',
@@ -139,7 +163,9 @@ window.__ModuleLoader__.load({
         ),
         error ? h('p', { style: { fontSize: 12, color: '#e5484d' } }, error) : null,
         h('p', { style: { marginTop: 22, fontSize: 12, opacity: 0.55 } },
-          busy ? '保存中……' : '改动即时生效，写在本机 %LOCALAPPDATA%\\DSH\\taskbar-dot\\settings.json')
+          busy
+            ? (pending === 'preview' ? '试听中……' : '保存中……')
+            : '改动即时生效，写在本机 %LOCALAPPDATA%\\DSH\\taskbar-dot\\settings.json')
       )
     }
 
